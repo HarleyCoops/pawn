@@ -3,3 +3,4 @@ checkpoints/
 __pycache__/
 .venv/
 .DS_Store
+rl/runs/*.pt
