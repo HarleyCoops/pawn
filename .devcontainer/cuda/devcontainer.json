@@ -1,0 +1,25 @@
+{
+  "name": "Pawn (CUDA)",
+  "build": {
+    "dockerfile": "../../Dockerfile.cuda",
+    "context": "../.."
+  },
+  "workspaceFolder": "/workspace",
+  "remoteUser": "root",
+  "runArgs": ["--gpus", "all"],
+  "hostRequirements": {
+    "gpu": "optional"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-python.python"],
+      "settings": {
+        "python.defaultInterpreterPath": "/workspace/.venv/bin/python"
+      }
+    }
+  },
+  "remoteEnv": {
+    "STOCKFISH_PATH": "/usr/local/bin/stockfish",
+    "NVIDIA_VISIBLE_DEVICES": "all"
+  }
+}

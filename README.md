@@ -107,8 +107,15 @@ Going from 60M to 180M positions raised puzzle accuracy from 71.9% to 74.6% and 
 
 ## Usage
 
-Requires macOS on Apple silicon (MLX), [uv](https://docs.astral.sh/uv/), and for matches and
-data prep, `stockfish` and `zstd` (`brew install stockfish zstd`).
+The training commands below are the macOS path (Apple silicon, MLX). Linux, Windows,
+and WSL setup, including a one-million-position prep, is in
+[`docs/SETUP_LINUX_PC.md`](docs/SETUP_LINUX_PC.md). A rented NVIDIA GPU on Prime
+Intellect is in [`docs/RUN_ON_PRIME_INTELLECT.md`](docs/RUN_ON_PRIME_INTELLECT.md).
+`train.py` still imports MLX. On Linux that import does not currently start; the
+PyTorch port of the trainer is separate.
+
+Requires [uv](https://docs.astral.sh/uv/), and for matches and data prep, `stockfish`
+and `zstd` (`brew install stockfish zstd` on macOS).
 
 **Play in the browser:**
 
@@ -133,9 +140,27 @@ uv run play.py weights/pawn-1m --levels 1600 1900 2200 --games 200 --avoid-repet
 
 ```bash
 mkdir -p data
+```
+
+```bash
 curl -L -o data/puzzles.csv https://storage.googleapis.com/searchless_chess/data/puzzles.csv
-curl -s https://database.lichess.org/lichess_db_eval.jsonl.zst | zstd -dc | uv run prep.py   # ~15GB of shards
-uv run train.py --name pawn1m_180m                                                           # ~10 hours on an M4 Pro
+```
+
+```bash
+curl -s https://database.lichess.org/lichess_db_eval.jsonl.zst | zstd -dc | uv run prep.py --small
+```
+
+`--small` keeps the first 1,000,000 training positions. The full run is the same
+command without `--small` (about 15GB of shards):
+
+```bash
+curl -s https://database.lichess.org/lichess_db_eval.jsonl.zst | zstd -dc | uv run prep.py
+```
+
+On a Mac, training is about 10 hours:
+
+```bash
+uv run train.py --name pawn1m_180m
 ```
 
 `prep.py` drops every position from the puzzle set before writing training data, and holds out
@@ -148,9 +173,12 @@ the first ~120K positions of the dump as a validation set.
 | `pawn/board.py` | Board encoding, move indexing, centipawn-to-win-probability conversion |
 | `pawn/model.py` | The model, plus saving and loading |
 | `pawn/engine.py` | Batched move selection with legal-move masking; puzzle scoring |
-| `prep.py` | Streams the Lichess dump into training shards |
+| `prep.py` | Streams the Lichess dump into training shards (`--small`, `--url`) |
 | `train.py` | Training loop with validation and puzzle checkpoints |
 | `play.py` | Matches against Stockfish with Elo estimation |
+| `docs/SETUP_LINUX_PC.md` | Linux, Windows, and Docker setup |
+| `docs/RUN_ON_PRIME_INTELLECT.md` | One GPU pod on Prime Intellect |
+| `Dockerfile.cpu`, `Dockerfile.cuda` | CPU and CUDA images (Stockfish, zstd, uv) |
 | `demo.py`, `pawn/demo.html` | Browser demo |
 | `weights/` | Final model (2MB) |
 | `results/` | Training logs, ablations and match results |

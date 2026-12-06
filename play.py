@@ -14,11 +14,13 @@ import numpy as np
 
 from pawn.engine import Engine
 from pawn.model import load
+from pawn.stockfish import resolve_stockfish
 
 
-def play_level(engine, level, games, movetime, open_plies, temp, seed, avoid_repetition):
+def play_level(engine, level, games, movetime, open_plies, temp, seed, avoid_repetition, stockfish):
     rng = np.random.default_rng(seed)
-    sfs = [chess.engine.SimpleEngine.popen_uci("stockfish") for _ in range(games)]
+    # A one-element list keeps paths that contain spaces intact.
+    sfs = [chess.engine.SimpleEngine.popen_uci([stockfish]) for _ in range(games)]
     for sf in sfs:
         sf.configure({"UCI_LimitStrength": True, "UCI_Elo": level, "Threads": 1, "Hash": 16})
     boards = [chess.Board() for _ in range(games)]
@@ -78,13 +80,20 @@ def main():
     ap.add_argument("--open-plies", type=int, default=8, help="plies sampled with temperature for variety")
     ap.add_argument("--temp", type=float, default=0.5)
     ap.add_argument("--avoid-repetition", action="store_true")
+    ap.add_argument(
+        "--stockfish",
+        default=None,
+        help="Stockfish executable (default: STOCKFISH_PATH, then PATH, then common install locations)",
+    )
     args = ap.parse_args()
 
+    stockfish = resolve_stockfish(args.stockfish)
+    print(f"using Stockfish at {stockfish}", flush=True)
     engine = Engine(load(args.checkpoint))
     results = []
     for k, level in enumerate(args.levels):
         w, d, l, s, draws, _ = play_level(
-            engine, level, args.games, args.movetime, args.open_plies, args.temp, k, args.avoid_repetition
+            engine, level, args.games, args.movetime, args.open_plies, args.temp, k, args.avoid_repetition, stockfish
         )
         perf = level + 400 * math.log10(max(s, 1e-3) / max(1 - s, 1e-3))
         print(f"vs SF {level}: +{w} ={d} -{l}  score {s:.3f}  perf {perf:.0f}  draws {dict(draws)}", flush=True)

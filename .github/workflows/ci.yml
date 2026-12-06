@@ -1,0 +1,33 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Stockfish and zstd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y stockfish zstd
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: uv sync --group dev
+
+      - name: Run tests
+        run: uv run --no-sync pytest -q
+
+      # train.py imports MLX today. The published Linux wheel loads a
+      # libmlx.so that is not in the wheel, so `import pawn.model` fails here.
+      # tests/test_backend_import.py skips that import. When the PyTorch port
+      # lands, uv sync installs whatever pyproject.toml requires and the same
+      # test imports the model if that backend loads. Do not add a step that
+      # fails the job because MLX or CUDA is missing.

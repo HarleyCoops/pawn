@@ -1,0 +1,42 @@
+# CUDA image for a machine with an NVIDIA driver.
+# The base image is Ubuntu 24.04 so apt's Stockfish is new enough to offer
+# UCI_Elo, which play.py sets. Build does not need a GPU. Running a GPU
+# container does: docker run --gpus all.
+# PyTorch is not installed here. train.py still imports MLX, and the port
+# that replaces it has not landed. After it lands, rebuild, or on the pod run
+# uv sync so the pinned torch wheel is what gets installed.
+FROM nvidia/cuda:12.6.3-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/workspace/.venv/bin:/usr/local/bin:${PATH}" \
+    STOCKFISH_PATH=/usr/local/bin/stockfish \
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=/workspace/.venv \
+    UV_PYTHON_INSTALL_DIR=/opt/uv-python
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends stockfish zstd ca-certificates curl git \
+    && ln -sf /usr/games/stockfish /usr/local/bin/stockfish \
+    && rm -rf /var/lib/apt/lists/* \
+    && printf 'uci\nquit\n' | stockfish | grep -q UCI_Elo
+
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /usr/local/bin/
+
+WORKDIR /workspace
+
+COPY pyproject.toml uv.lock .python-version ./
+RUN uv python install 3.12 \
+    && uv sync --frozen --no-dev
+
+COPY pawn ./pawn
+COPY prep.py play.py demo.py train.py ./
+COPY scripts ./scripts
+COPY docs ./docs
+COPY weights ./weights
+COPY README.md ./
+
+RUN python -c "import prep, pawn.board, pawn.stockfish; print(pawn.stockfish.resolve_stockfish())"
+
+CMD ["bash"]

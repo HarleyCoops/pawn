@@ -1,0 +1,9 @@
+.git
+.venv
+data
+checkpoints
+**/__pycache__
+**/*.pyc
+.pytest_cache
+results
+.cursor

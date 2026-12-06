@@ -1,0 +1,20 @@
+{
+  "name": "Pawn (CPU)",
+  "build": {
+    "dockerfile": "../Dockerfile.cpu",
+    "context": ".."
+  },
+  "workspaceFolder": "/workspace",
+  "remoteUser": "root",
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-python.python"],
+      "settings": {
+        "python.defaultInterpreterPath": "/workspace/.venv/bin/python"
+      }
+    }
+  },
+  "remoteEnv": {
+    "STOCKFISH_PATH": "/usr/local/bin/stockfish"
+  }
+}

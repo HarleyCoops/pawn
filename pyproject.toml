@@ -11,4 +11,14 @@ dependencies = [
     "mlx>=0.32",
     "numpy>=2.5.5",
     "python-chess>=1.999",
+    "zstandard>=0.23",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
