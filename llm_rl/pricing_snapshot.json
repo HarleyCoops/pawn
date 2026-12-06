@@ -1,0 +1,76 @@
+{
+  "retrieved": "2026-12-06",
+  "pricing_json": "https://tinker-docs.thinkingmachines.ai/tinker/models.json",
+  "pricing_docs": "https://tinker-docs.thinkingmachines.ai/tinker/models/models_and_pricing/",
+  "lr_json": "https://github.com/thinking-machines-lab/tinker-cookbook/blob/main/tinker_cookbook/lr_multipliers.json",
+  "reference_lr": 0.00075,
+  "rl_lr_factor": 0.1,
+  "rl_lr_note": "Inkling skill: start RL near 0.1 * get_lr(model_name). This is a sweep starting point, not a tuned optimum.",
+  "models": {
+    "thinkingmachines/Inkling-2-Small": {
+      "name": "Inkling 2 Small (64K train / 1M sample)",
+      "total_params": 594000000000,
+      "active_params": 17000000000,
+      "context": "64K",
+      "prefill_per_million": 0.3,
+      "cached_prefill_per_million": 0.03,
+      "sample_per_million": 1.0,
+      "train_per_million": 1.5,
+      "free": false,
+      "lr_multiplier": 0.57,
+      "paid_equivalent_of": null
+    },
+    "thinkingmachines/Inkling-2-Small:peft:262144": {
+      "name": "Inkling 2 Small (256K train / 1M sample)",
+      "total_params": 594000000000,
+      "active_params": 17000000000,
+      "context": "256K",
+      "prefill_per_million": 0.3,
+      "cached_prefill_per_million": 0.03,
+      "sample_per_million": 1.0,
+      "train_per_million": 3.0,
+      "free": false,
+      "lr_multiplier": 0.57,
+      "paid_equivalent_of": null
+    },
+    "thinkingmachines/Inkling-2-Mini": {
+      "name": "Inkling 2 Mini (64K train / 1M sample)",
+      "total_params": 26400000000,
+      "active_params": 5400000000,
+      "context": "64K",
+      "prefill_per_million": 0.15,
+      "cached_prefill_per_million": 0.015,
+      "sample_per_million": 0.5,
+      "train_per_million": 0.75,
+      "free": false,
+      "lr_multiplier": 0.72,
+      "paid_equivalent_of": null
+    },
+    "thinkingmachines/Inkling-2-Mini:peft:262144": {
+      "name": "Inkling 2 Mini (256K train / 1M sample)",
+      "total_params": 26400000000,
+      "active_params": 5400000000,
+      "context": "256K",
+      "prefill_per_million": 0.15,
+      "cached_prefill_per_million": 0.015,
+      "sample_per_million": 0.5,
+      "train_per_million": 1.5,
+      "free": false,
+      "lr_multiplier": 0.72,
+      "paid_equivalent_of": null
+    },
+    "thinkingmachines/Inkling-2-Mini:peft:65536:free": {
+      "name": "Inkling 2 Mini (free)",
+      "total_params": 26400000000,
+      "active_params": 5400000000,
+      "context": "64K",
+      "prefill_per_million": 0.0,
+      "cached_prefill_per_million": 0.0,
+      "sample_per_million": 0.0,
+      "train_per_million": 0.0,
+      "free": true,
+      "lr_multiplier": 0.72,
+      "paid_equivalent_of": "thinkingmachines/Inkling-2-Mini"
+    }
+  }
+}
