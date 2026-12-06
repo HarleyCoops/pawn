@@ -167,7 +167,21 @@ def score_reply(
     puzzle_target: str | None,
     cfg: RunConfig,
     analyser: StockfishAnalyser | None = None,
+    truncated: bool = False,
 ) -> RewardParts:
+    # A cut-off thought can contain a move-shaped token before the answer.
+    # Counting that as a success teaches the model to think longer, which is
+    # what pushed every sample into the token cap on the free-tier smoke.
+    if truncated:
+        return RewardParts(
+            total=cfg.illegal_reward,
+            status="unparseable",
+            uci=None,
+            quality=None,
+            puzzle_hit=None,
+            best_move=False if lines else None,
+            exact_format=False,
+        )
     parsed = parse_model_move(board, text)
     if parsed.status != "legal" or parsed.uci is None:
         return RewardParts(
@@ -187,6 +201,9 @@ def score_reply(
     if puzzle_target is not None and cfg.puzzle_reward:
         hit = puzzle_hit(board, parsed.uci, puzzle_target)
         total += cfg.puzzle_weight * hit
+    exact = text.strip().lower() == parsed.uci
+    if exact:
+        total += cfg.format_bonus
     return RewardParts(
         total=total,
         status="legal",
@@ -194,4 +211,5 @@ def score_reply(
         quality=quality,
         puzzle_hit=hit,
         best_move=is_best,
+        exact_format=exact,
     )

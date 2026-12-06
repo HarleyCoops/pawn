@@ -65,10 +65,10 @@ A **reward** is a number we give one reply. Higher is better. An **advantage** i
 For the starting position the user message looks like this, shortened:
 
 ```
-Reply with exactly one legal chess move in UCI.
-A UCI move is the from-square then the to-square, like e2e4.
-For a promotion, add a piece letter: e7e8q.
-Do not write an explanation.
+Your entire reply is one line: a single legal UCI move, then stop.
+Example line: e2e4
+A promotion looks like e7e8q.
+Do not explain. Do not write a plan, a thought, or any word before the move.
 
 FEN: rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1
 Side to move: white
@@ -77,13 +77,17 @@ Legal moves: a2a3 a2a4 b1a3 b1c3 ...
 
 The legal-move list is there so the model does not have to invent the rules from memory. We still check the answer. Listing a move in the prompt is not the same as playing it.
 
-Inkling also expects a thinking-effort setting. The renderer inserts that message. We do not write it ourselves. The [Inkling skill](https://github.com/thinking-machines-lab/tinker-cookbook/blob/main/skills/inkling/SKILL.md) says to set effort on purpose. This experiment uses `0.0`, the "none" preset, because the answer we want is a few characters. Effort `0.0` asks for little reasoning. It is not a hard switch: the model may still think. `max_completion_tokens` (default 64) is the hard cut. If almost every reply is cut off before a move, raise that limit and raise the token cap with it. Higher effort, such as the renderer default `0.9`, can spend thousands of tokens on a chain of thought. That would blow the cap and the dollar estimate.
+Inkling also expects a thinking-effort setting. The renderer inserts that message. We do not write it ourselves. The [Inkling skill](https://github.com/thinking-machines-lab/tinker-cookbook/blob/main/skills/inkling/SKILL.md) and the [thinking-effort guide](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/thinking-effort/) say to set effort on purpose. This experiment uses `0.0`, the "none" preset. Effort `0.0` asks for little reasoning. It is not a hard switch: the model may still open a thought. The cookbook's own sampler budgets 4096 tokens below effort 0.2, because a thought that is cut off mid-structure does not contain the answer. We do not copy that 4096 budget. A chess move is one line, and a 4096-token thought would blow the dollar cap on Inkling 2 Small. Sampling stops on the renderer's end-of-turn token ids (`get_stop_sequences()`, which is how `tml_v0` signals `ModelEndSampling`) and, when the types match, on a newline, so a one-line reply can end. `max_completion_tokens` is 128, which is headroom for that line plus the stop, not a budget for a chain of thought. Higher effort, such as the renderer default `0.9`, can spend thousands of tokens before the move. Leave effort at `0.0` for this task.
 
 The live renderer is `tml_v0`, chosen by `model_info.get_recommended_renderer_name`. Do not call `tokenizer.encode` on the prompt. The Inkling tokenizer has no chat template, so a raw encode is the wrong token sequence. The mock client does not have that renderer. It turns each character into a byte and labels its token counter `mock-utf8-bytes`. Those counts are not Inkling tokens.
 
 ## Parsing, and the penalty
 
 `parse_model_move` looks for the first token shaped like a UCI move. `E2E4`, a move inside a code fence, and "I choose e2e4" all count as `e2e4`. If the text has no UCI shape, we try a short algebraic move such as `Nf3`. If the first UCI token is not legal, we do not go hunting for a second move. Old castling spelling (`e1h1`) is accepted when the normal spelling (`e1g1`) is legal.
+
+A reply only counts when the renderer saw a clean end (`ParseTermination` other than `MALFORMED`). `parse_response` falls back to the raw decode when a thought is cut off. That raw decode can contain a move-shaped fragment. Scoring that fragment as a success trains the model to keep thinking. The free-tier smoke showed the pattern: step 0 trained 8 rows (loss 11.0, 2,122 train tokens) with legal rate 0.5 and best-move rate 0.375. Prompts on that run were about 204-263 tokens. Steps 1-3 each sampled 512 tokens, which is 8 replies at the old 64-token cap, with legal rate 0 and no update. Overall, 4 of 32 replies were legal. The renderer's end-of-turn stop ids were already passed to `SamplingParams`. Those stops did not fire inside 64 tokens. That is what a thought looks like when `max_tokens` cuts it before `ModelEndSampling`. `effort=0.0` does not forbid that thought. The [thinking-effort guide](https://tinker-docs.thinkingmachines.ai/cookbook/inkling/thinking-effort/) says so, and the cookbook sampler uses 4096 tokens below effort 0.2 for that reason.
+
+`train` now runs one supervised step first. The target is the bare move, at the same effort as sampling, so the sampler starts from "write `e2e4` and stop." An exact one-line reply also gets a format bonus of 0.5 on top of the move-quality reward. A cut-off reply scores -1 even if the unfinished text contains a UCI token. Pass `--sft-steps 0` to skip the warm-start.
 
 Anything we cannot read, and any illegal move, gets `illegal_reward`, default `-1`. A legal move is never given that penalty. The two cases are counted separately, so a run can show "half the replies were illegal" rather than hiding that inside the average reward.
 
@@ -150,23 +154,25 @@ These prices are per million tokens, from [models.json](https://tinker-docs.thin
 
 Prefill is the prompt, charged when sampling. Sample is the generated text. Train is the forward-backward pass. A forward pass made by the training client is billed at the train price. Cached prefill is the discount if the service reuses a prompt. The headline estimate does **not** assume a cache hit. A second figure assumes that, inside a group, one sample pays full prefill and the rest pay the cached price. Both are estimates.
 
-The default Small run is an upper bound, not a measurement of a live request:
+The headline Small estimate uses the lengths we expect after the format fix, not a guess that every sample rambles to the cap:
 
-- 2 steps, 2 positions per step, 4 samples each, so 16 samples
-- assumed prompt length 512 tokens (a real FEN prompt is usually shorter; 512 is the budget we plan against)
-- every completion hits the cap of 64 tokens
+- 1 supervised warm-start step on 2 positions, then 2 RL steps, 2 positions per step, 4 samples each (16 RL samples)
+- prompt length 263 tokens, the high end of the 204-263 prompts measured on the free-tier smoke
+- 8 completion tokens for a finished one-line move plus the end token
 
 ```
-prefill = 16 * 512 = 8192
-sample  = 16 * 64  = 1024
-train    = 16 * (512 + 64) = 9216
-dollars  = 8192 * 0.30/1e6 + 1024 * 1.00/1e6 + 9216 * 1.50/1e6
-         = 0.0173056
+prefill = 16 * 263 = 4208
+sample  = 16 * 8   = 128
+rl train = 16 * (263 + 8) = 4336
+sft train = 2 * (263 + 8) = 542
+train = 4336 + 542 = 4878
+dollars = 4208 * 0.30/1e6 + 128 * 1.00/1e6 + 4878 * 1.50/1e6
+        = 0.0087074
 ```
 
-`python3 -m llm_rl estimate` printed `billed_usd_estimate` `0.0173056`, `cached_group_usd_estimate` `0.01564672`, `billed_tokens` `18432`, and `within_cost_ceiling` true. The ceiling is `$0.25`. The hard caps on that default are 2 steps and 25,000 tokens. `18432` is under `25000`, which is why the default run is allowed to start. A longer run must raise both the limit and the hard cap (`--steps` and `--hard-max-steps`, or `--max-tokens` and `--hard-max-tokens`). If the conservative estimate then exceeds `$0.25`, a live run stops unless you pass `--accept-estimated-cost`.
+`python3 -m llm_rl estimate` printed `billed_usd_estimate` `0.0087074` and `billed_tokens` `9214`. The same command's `worst_case_usd_estimate` is `0.0135074` (`13054` tokens) if every RL sample instead hits the 128-token cap. The spend gate uses that worst case. Both are estimates. The ceiling is `$0.25`. The hard caps on the default are 2 RL steps and 25,000 tokens. `13054` is under `25000`. A longer run must raise both the limit and the hard cap (`--steps` and `--hard-max-steps`, or `--max-tokens` and `--hard-max-tokens`). If the worst-case estimate then exceeds `$0.25`, a live run stops unless you pass `--accept-estimated-cost`.
 
-The free smoke test (`--smoke-free`) allows 4 steps and 100,000 tokens. Its billed estimate is `$0`. The same token upper bound priced as paid Mini 64K was `paid_equivalent_usd_estimate` `0.0173056`. That number is not a bill. Free training is rate limited, and the pricing page says a prepaid account needs a positive balance even for the free tier.
+The free smoke test (`--smoke-free`) allows 4 RL steps, 1 warm-start step, and 100,000 tokens. Its billed estimate is `$0`. The same realistic token plan priced as paid Mini 64K was `paid_equivalent_usd_estimate` `0.0083009` (`17886` tokens). The worst-case token count for that preset is `25566`, still under the cap, and its billed worst case is `$0` because the free id's snapshot prices are zero. That paid-equivalent number is not a bill. Free training is rate limited, and the pricing page says a prepaid account needs a positive balance even for the free tier.
 
 Token accounting in the loop counts, with no cache discount:
 
@@ -294,10 +300,10 @@ On the sample file every training position already has lines, so Stockfish is no
 
 Verified on this machine, with `TINKER_API_KEY` unset:
 
-- `python3 -m unittest discover -s llm_rl/tests -t .` — 34 tests, all passing. That includes parsing, the reward math, the held-out split, the datum shift, a mock GRPO loop, a fake Tinker SDK object driving the same loop, the cost formula, and the command-line gates.
-- `python3 -m llm_rl estimate` — Small, `billed_usd_estimate` about `$0.0173`, 18,432 assumed tokens, inside the cap. This is an estimate.
-- `python3 -m llm_rl estimate --smoke-free` — billed `$0`, paid-equivalent estimate about `$0.0173` at Mini's paid 64K rates.
-- `python3 -m llm_rl train --mock` on the fixture files — `api_called` false. Two steps. Legal-move rate `0.5` on both steps (the mock's script writes two legal replies and two bad ones per group of four). Best-move match `0.125` then `0.0`. Mean reward about `-0.31` then `-0.37`. `13368` tokens counted by the byte stand-in, not by Inkling's tokenizer. The mock loss number is the number of training rows, not a model loss.
+- `python3 -m unittest discover -s llm_rl/tests -t .` — 38 tests, all passing. That includes parsing, the reward math, a truncated reply that contains `e2e4` scoring as unparseable, the held-out split, the datum shift, a mock GRPO loop, a fake Tinker SDK object driving the same loop (stop list `["<stop>", "\n"]`), the cost formula, and the command-line gates.
+- `python3 -m llm_rl estimate` — Small headline `billed_usd_estimate` `0.0087074` (9,214 tokens) and worst case `0.0135074` (13,054 tokens). Both are estimates. Both sit inside the cap.
+- `python3 -m llm_rl estimate --smoke-free` — billed `$0`. Paid-equivalent estimate `0.0083009` at Mini's paid 64K rates for the realistic token plan.
+- `python3 -m llm_rl train --mock` on the fixture files — `api_called` false. One SFT step (812 byte-tokens), then two RL steps. Legal-move rate `0.5` on both RL steps (the mock's script writes two legal replies and two bad ones per group of four). `n_truncated` was 0. Best-move match `0.125` then `0.0`. Mean reward about `-0.06` then `-0.12`, which is higher than before the format bonus. These byte counts are not Inkling tokens. The mock loss number is the number of training rows, not a model loss.
 - `python3 -m llm_rl sft --mock` on the same files — two steps, `1670` byte-tokens of train tokens, no sampling. Cross-entropy. Not a chess result.
 - `python3 -m llm_rl compare --mock` — both phases on one mock trainer. The note in the JSON says the sampler does not change.
 - `python3 -m llm_rl train` with no key — exit 2, `api_called` false.

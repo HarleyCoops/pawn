@@ -80,9 +80,18 @@ class CostTests(unittest.TestCase):
         self.assertFalse(price.free)
         prefill, sample, train = project_rl_tokens(cfg)
         n = cfg.max_steps * cfg.groups_per_batch * cfg.group_size
+        self.assertEqual(cfg.assumed_prompt_tokens, 263)
+        self.assertEqual(cfg.expected_completion_tokens, 8)
+        self.assertEqual(cfg.max_completion_tokens, 128)
         self.assertEqual(prefill, n * cfg.assumed_prompt_tokens)
-        self.assertEqual(sample, n * cfg.max_completion_tokens)
-        self.assertEqual(train, n * (cfg.assumed_prompt_tokens + cfg.max_completion_tokens))
+        self.assertEqual(sample, n * cfg.expected_completion_tokens)
+        sft_train = cfg.sft_steps * cfg.groups_per_batch * (
+            cfg.assumed_prompt_tokens + cfg.expected_completion_tokens
+        )
+        self.assertEqual(
+            train,
+            n * (cfg.assumed_prompt_tokens + cfg.expected_completion_tokens) + sft_train,
+        )
         estimate = estimate_run(cfg)
         expected = (
             prefill * 0.30 / 1_000_000
@@ -103,6 +112,11 @@ class CostTests(unittest.TestCase):
         )
         self.assertAlmostEqual(estimate.cached_group_usd, cached_usd)
         self.assertLess(estimate.cached_group_usd, estimate.billed_usd)
+        self.assertIsNotNone(estimate.worst_case_usd)
+        assert estimate.worst_case_usd is not None
+        self.assertGreater(estimate.worst_case_usd, estimate.billed_usd)
+        self.assertLess(estimate.worst_case_usd, cfg.cost_ceiling_usd)
+        self.assertLess(estimate.worst_case_tokens or 0, cfg.max_tokens)
 
     def test_free_smoke_bills_zero_and_shows_a_paid_equivalent(self) -> None:
         cfg = free_smoke_config()
@@ -134,6 +148,9 @@ class CostTests(unittest.TestCase):
             RunConfig(group_size=1)
         lr, source = learning_rate(DEFAULT_MODEL, "rl")
         self.assertAlmostEqual(lr, 0.00075 * 0.57 * 0.1)
-        self.assertIn("snapshot", source)
+        # Installed tinker-cookbook reports get_lr; otherwise the snapshot string is used.
+        # Both multiply by rl_lr_factor 0.1. The numeric value is the check that matters.
+        self.assertTrue("get_lr" in source or "snapshot" in source)
+        self.assertIn("rl_lr_factor", source)
         sft, _source = learning_rate(FREE_SMOKE_MODEL, "sft")
         self.assertAlmostEqual(sft, 0.00075 * 0.72)

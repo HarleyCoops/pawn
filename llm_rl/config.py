@@ -30,14 +30,25 @@ class RunConfig:
     hard_max_tokens: int = 25_000
     groups_per_batch: int = 2
     group_size: int = 4
-    max_completion_tokens: int = 64
-    assumed_prompt_tokens: int = 512
+    # Room for one line plus the end-of-turn token. The free smoke showed that
+    # 64 tokens was enough for a short first answer and too small once the
+    # model started a reasoning trace: every later sample hit the cap.
+    max_completion_tokens: int = 128
+    # High end of the prompt lengths measured on the free-tier smoke (204-263).
+    assumed_prompt_tokens: int = 263
+    # A finished UCI line plus the end token. Not the cap.
+    expected_completion_tokens: int = 8
+    # One supervised step on the bare move before RL, so sampling starts in format.
+    sft_steps: int = 1
+    hard_max_sft_steps: int = 2
     temperature: float = 1.0
     eval_temperature: float = 0.0
     effort: float = 0.0
     loss: LossName = "importance_sampling"
     normalize_advantage_std: bool = False
     illegal_reward: float = -1.0
+    # Added when the whole reply is the UCI move, with no other words.
+    format_bonus: float = 0.5
     quality_weight: float = 1.0
     puzzle_weight: float = 1.0
     puzzle_reward: bool = False
@@ -92,6 +103,17 @@ def validate_config(cfg: RunConfig) -> None:
         raise ValueError("max_completion_tokens must be at least 1")
     if cfg.assumed_prompt_tokens < 1:
         raise ValueError("assumed_prompt_tokens must be at least 1")
+    if cfg.expected_completion_tokens < 1:
+        raise ValueError("expected_completion_tokens must be at least 1")
+    if cfg.sft_steps < 0:
+        raise ValueError("sft_steps must be >= 0")
+    if cfg.hard_max_sft_steps < 0:
+        raise CapError("hard_max_sft_steps must be >= 0")
+    if cfg.sft_steps > cfg.hard_max_sft_steps:
+        raise CapError(
+            f"sft_steps {cfg.sft_steps} is above hard_max_sft_steps {cfg.hard_max_sft_steps}. "
+            "Raise --hard-max-sft-steps on purpose if you want a longer warm-start."
+        )
     if cfg.lora_rank < 1:
         raise ValueError("lora_rank must be at least 1")
     if not 0.0 <= cfg.effort < 1.0:

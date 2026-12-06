@@ -82,6 +82,7 @@ async def run_grpo(
     cfg: RunConfig,
     learning_rate: float,
     analyser: StockfishAnalyser | None = None,
+    spent_tokens: int = 0,
 ) -> RunSummary:
     summary = RunSummary(
         mode="unspecified",
@@ -91,7 +92,7 @@ async def run_grpo(
         token_counter=trainer.token_counter,
         stopped_reason="completed",
     )
-    spent = 0
+    spent = spent_tokens
     for step in range(cfg.max_steps):
         batch = _batch(examples, step, cfg.groups_per_batch)
         rendered = [trainer.render_prompt(user_prompt(example.board()), cfg.effort) for example in batch]
@@ -112,6 +113,7 @@ async def run_grpo(
         legal_flags: list[bool] = []
         best_flags: list[bool] = []
         puzzle_flags: list[float] = []
+        n_truncated = 0
         n_degenerate = 0
         datums: list[TokenDatum] = []
         prefill_tokens = 0
@@ -132,9 +134,18 @@ async def run_grpo(
             sample_tokens += sum(len(item.token_ids) for item in completions)
             board = example.board()
             parts = [
-                score_reply(board, item.text, example.lines, example.puzzle_target, cfg, analyser)
+                score_reply(
+                    board,
+                    item.text,
+                    example.lines,
+                    example.puzzle_target,
+                    cfg,
+                    analyser,
+                    truncated=item.truncated,
+                )
                 for item in completions
             ]
+            n_truncated += sum(1 for item in completions if item.truncated)
             group_rewards = [part.total for part in parts]
             advantages = group_advantages(group_rewards, normalize_std=cfg.normalize_advantage_std)
             rewards.extend(group_rewards)
@@ -179,6 +190,7 @@ async def run_grpo(
                 sample_tokens=sample_tokens,
                 train_tokens=train_tokens,
                 loss=loss_value,
+                n_truncated=n_truncated,
             )
         )
     return summary

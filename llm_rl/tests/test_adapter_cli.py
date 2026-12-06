@@ -16,7 +16,10 @@ from llm_rl.tinker_client import (
     MissingApiKeyError,
     TinkerTrainer,
     datum_to_sdk,
+    newline_token_from_tokenizer,
     require_api_key,
+    sampling_stop_sequences,
+    termination_is_clean,
     tokens_of_model_input,
 )
 
@@ -146,6 +149,30 @@ class _Renderer:
         return _ModelInput("sft", [1, 2, 3, 4]), [0.0, 0.0, 1.0, 1.0]
 
 
+class StopTests(unittest.TestCase):
+    def test_newline_matches_the_stop_type(self) -> None:
+        self.assertEqual(sampling_stop_sequences(["<stop>"], "\n"), ["<stop>", "\n"])
+        self.assertEqual(sampling_stop_sequences([7], 10), [7, 10])
+        self.assertEqual(sampling_stop_sequences([7], "\n"), [7])
+
+    def test_malformed_termination_is_not_clean(self) -> None:
+        self.assertFalse(termination_is_clean("MALFORMED"))
+        self.assertTrue(termination_is_clean("stop_sequence"))
+
+        class Clean:
+            is_clean = False
+
+        self.assertFalse(termination_is_clean(Clean()))
+
+    def test_newline_token_is_a_single_id(self) -> None:
+        class Tok:
+            def encode(self, text, add_special_tokens=False):
+                return [13] if text == "\n" else [1, 2]
+
+        self.assertEqual(newline_token_from_tokenizer(Tok()), 13)
+        self.assertIsNone(newline_token_from_tokenizer(None))
+
+
 class AdapterTests(unittest.IsolatedAsyncioTestCase):
     def test_missing_key_message_has_no_secret(self) -> None:
         old = os.environ.pop("TINKER_API_KEY", None)
@@ -189,7 +216,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
         sdk_datum = client.forward[0][1][0]
         advantages = sdk_datum.loss_fn_inputs["advantages"].data
         self.assertIn(0.0, advantages)
-        self.assertEqual(client.sampler.calls[0].stop, ["<stop>"])
+        self.assertEqual(client.sampler.calls[0].stop, ["<stop>", "\n"])
         self.assertEqual(renderer.efforts[0], 0.0)
         self.assertGreater(summary.steps[0].n_datums, 0)
         ids = tokens_of_model_input(renderer.build_generation_prompt([{"role": "user", "content": "hi"}], effort=0.0))

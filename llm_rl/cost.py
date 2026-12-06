@@ -25,30 +25,45 @@ class CostEstimate:
     sample_per_million: float
     train_per_million: float
     assumptions: tuple[str, ...]
+    worst_case_usd: float | None = None
+    worst_case_tokens: int | None = None
 
     @property
     def billed_tokens(self) -> int:
         return self.prefill_tokens + self.sample_tokens + self.train_tokens
 
+    def ceiling_usd(self) -> float:
+        """The figure the spend gate uses. Rambling to the completion cap is the conservative one."""
+        if self.worst_case_usd is None:
+            return self.billed_usd
+        return self.worst_case_usd
+
     def within_ceiling(self, ceiling_usd: float) -> bool:
-        return self.billed_usd <= ceiling_usd
+        return self.ceiling_usd() <= ceiling_usd
 
 
 class CostCeilingError(RuntimeError):
     """The conservative estimate is above the ceiling and the run was not confirmed."""
 
 
-def project_rl_tokens(cfg: RunConfig, prompt_tokens: int | None = None) -> tuple[int, int, int]:
-    """Upper bound for a full run: every completion hits ``max_completion_tokens``.
+def project_rl_tokens(
+    cfg: RunConfig,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+) -> tuple[int, int, int]:
+    """Token plan for one run.
 
-    Train tokens are prompt + completion for every sample. Sampling prefill is
-    counted once per sample, with no prompt-cache discount. SFT is separate.
+    The default completion length is the expected one-line move, not the cap.
+    Pass ``completion_tokens=cfg.max_completion_tokens`` for the ramble case.
+    Supervised warm-start tokens are train-only and always use the short move.
     """
     prompt = cfg.assumed_prompt_tokens if prompt_tokens is None else prompt_tokens
+    completion = cfg.expected_completion_tokens if completion_tokens is None else completion_tokens
     n = cfg.max_steps * cfg.groups_per_batch * cfg.group_size
     prefill = n * prompt
-    sample = n * cfg.max_completion_tokens
-    train = n * (prompt + cfg.max_completion_tokens)
+    sample = n * completion
+    train = n * (prompt + completion)
+    train += cfg.sft_steps * cfg.groups_per_batch * (prompt + cfg.expected_completion_tokens)
     return prefill, sample, train
 
 
@@ -95,6 +110,9 @@ def estimate_tokens(
     sample_tokens: int,
     train_tokens: int,
     group_size: int,
+    extra_assumptions: tuple[str, ...] = (),
+    worst_case_usd: float | None = None,
+    worst_case_tokens: int | None = None,
 ) -> CostEstimate:
     if min(prefill_tokens, sample_tokens, train_tokens) < 0:
         raise ValueError("token counts must be >= 0")
@@ -112,6 +130,7 @@ def estimate_tokens(
         "cached_group_usd assumes the other samples in a group hit the prompt cache",
         "train tokens are counted as prompt length plus completion length",
         f"snapshot retrieved {__snapshot_date()} from the models.json URL in pricing_snapshot.json",
+        *extra_assumptions,
     ]
     if price.free:
         notes.append(
@@ -133,6 +152,8 @@ def estimate_tokens(
         sample_per_million=price.sample_per_million,
         train_per_million=price.train_per_million,
         assumptions=tuple(notes),
+        worst_case_usd=worst_case_usd,
+        worst_case_tokens=worst_case_tokens,
     )
 
 
@@ -144,7 +165,28 @@ def __snapshot_date() -> str:
 
 def estimate_run(cfg: RunConfig, prompt_tokens: int | None = None) -> CostEstimate:
     prefill, sample, train = project_rl_tokens(cfg, prompt_tokens)
-    return estimate_tokens(cfg.model, prefill, sample, train, cfg.group_size)
+    worst_prefill, worst_sample, worst_train = project_rl_tokens(
+        cfg, prompt_tokens, completion_tokens=cfg.max_completion_tokens
+    )
+    price = model_price(cfg.model)
+    worst_usd = _uncached_dollars(price, worst_prefill, worst_sample, worst_train)
+    note = (
+        f"headline tokens use prompt {cfg.assumed_prompt_tokens} "
+        f"(high end of the 204-263 prompts measured on the free-tier smoke) "
+        f"and {cfg.expected_completion_tokens} completion tokens for a finished one-line move. "
+        f"worst_case_usd lets every RL sample hit the {cfg.max_completion_tokens}-token cap. "
+        f"Includes {cfg.sft_steps} supervised warm-start step(s) at the short-move length."
+    )
+    return estimate_tokens(
+        cfg.model,
+        prefill,
+        sample,
+        train,
+        cfg.group_size,
+        extra_assumptions=(note,),
+        worst_case_usd=worst_usd,
+        worst_case_tokens=worst_prefill + worst_sample + worst_train,
+    )
 
 
 def ceiling_blocks(estimate: CostEstimate, cfg: RunConfig) -> bool:
@@ -155,8 +197,9 @@ def require_under_ceiling(estimate: CostEstimate, cfg: RunConfig) -> None:
     if cfg.accept_estimated_cost:
         return
     if ceiling_blocks(estimate, cfg):
+        amount = estimate.ceiling_usd()
         raise CostCeilingError(
-            f"Conservative estimate ${estimate.billed_usd:.4f} is above the ceiling "
+            f"Conservative estimate ${amount:.4f} is above the ceiling "
             f"${cfg.cost_ceiling_usd:.4f} for {estimate.model_id}. "
             "This is an estimate. Pass --accept-estimated-cost to run anyway, "
             "or lower --steps / --groups / --group-size / --max-completion-tokens."

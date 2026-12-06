@@ -57,6 +57,8 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--group-size", type=int, default=None)
     parser.add_argument("--max-completion-tokens", type=int, default=None)
     parser.add_argument("--assumed-prompt-tokens", type=int, default=None)
+    parser.add_argument("--sft-steps", type=int, default=None)
+    parser.add_argument("--hard-max-sft-steps", type=int, default=None)
     parser.add_argument("--effort", type=float, default=None)
     parser.add_argument("--temperature", type=float, default=None)
     parser.add_argument("--learning-rate", type=float, default=None)
@@ -84,6 +86,8 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         "group_size": "group_size",
         "max_completion_tokens": "max_completion_tokens",
         "assumed_prompt_tokens": "assumed_prompt_tokens",
+        "sft_steps": "sft_steps",
+        "hard_max_sft_steps": "hard_max_sft_steps",
         "effort": "effort",
         "temperature": "temperature",
         "loss": "loss",
@@ -169,6 +173,10 @@ def _estimate_payload(cfg: RunConfig, objective: str) -> dict:
             "train": estimate.train_per_million,
         },
         "within_cost_ceiling": not ceiling_blocks(estimate, cfg),
+        "worst_case_usd_estimate": estimate.worst_case_usd,
+        "worst_case_tokens": estimate.worst_case_tokens,
+        "expected_completion_tokens": cfg.expected_completion_tokens,
+        "sft_steps": cfg.sft_steps,
         "cost_ceiling_usd": cfg.cost_ceiling_usd,
         "assumptions": list(estimate.assumptions),
         "caps": {
@@ -180,6 +188,8 @@ def _estimate_payload(cfg: RunConfig, objective: str) -> dict:
             "group_size": cfg.group_size,
             "max_completion_tokens": cfg.max_completion_tokens,
             "assumed_prompt_tokens": cfg.assumed_prompt_tokens,
+            "expected_completion_tokens": cfg.expected_completion_tokens,
+            "sft_steps": cfg.sft_steps,
             "effort": cfg.effort,
         },
         **lr_block,
@@ -218,14 +228,15 @@ async def _run_phase(
     mode: Mode,
     trainer: Trainer | SftTrainer,
     analyser: StockfishAnalyser | None,
+    spent_tokens: int = 0,
 ) -> dict:
     train, held_out, scored, report = _load(args, cfg)
     if phase == "sft":
         lr, source = _resolved_lr(cfg, "sft", args.learning_rate)
-        summary = await run_sft(train, trainer, cfg, lr)
+        summary = await run_sft(train, trainer, cfg, lr, spent_tokens=spent_tokens)
     elif phase == "rl":
         lr, source = _resolved_lr(cfg, "rl", args.learning_rate)
-        summary = await run_grpo(train, trainer, cfg, lr, analyser)
+        summary = await run_grpo(train, trainer, cfg, lr, analyser, spent_tokens=spent_tokens)
     else:
         raise RuntimeError(phase)
     summary.mode = mode
@@ -293,6 +304,35 @@ def cmd_train_like(args: argparse.Namespace, phase: str) -> int:
         trainer = await _open_trainer(cfg, mode)
         analyser = _open_analyser(cfg) if phase == "rl" else None
         try:
+            if phase == "rl" and cfg.sft_steps > 0:
+                sft_cfg = replace(
+                    cfg,
+                    max_steps=cfg.sft_steps,
+                    hard_max_steps=max(cfg.hard_max_steps, cfg.sft_steps),
+                )
+                sft_payload = await _run_phase("sft", args, sft_cfg, mode, trainer, None)
+                rl_payload = await _run_phase(
+                    "rl",
+                    args,
+                    cfg,
+                    mode,
+                    trainer,
+                    analyser,
+                    spent_tokens=int(sft_payload["billed_tokens"]),
+                )
+                return {
+                    "mode": mode,
+                    "api_called": mode == "live",
+                    "token_counter": rl_payload["token_counter"],
+                    "sft_steps": cfg.sft_steps,
+                    "note": (
+                        "One supervised warm-start on a bare UCI line, then GRPO. "
+                        "A sample that never emits the end-of-turn stop is truncated and scores as unparseable, "
+                        "even if a move appears inside the unfinished text."
+                    ),
+                    "sft": sft_payload,
+                    "rl": rl_payload,
+                }
             return await _run_phase(phase, args, cfg, mode, trainer, analyser)
         finally:
             if analyser is not None:

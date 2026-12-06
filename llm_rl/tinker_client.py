@@ -36,6 +36,68 @@ def require_api_key() -> None:
         )
 
 
+def sampling_stop_sequences(renderer_stops: list[Any], newline_token: int | str | None) -> list[Any]:
+    """Renderer end-of-turn stops, plus a newline when it has the same type.
+
+    SamplingParams.stop is either all strings or all token ids. A mixed list
+    is rejected, so a newline is added only when it matches the list we have.
+    The newline is what ends a one-line UCI reply if the model does not emit
+    the end-of-turn token immediately.
+    """
+    stops = list(renderer_stops)
+    if newline_token is None:
+        return stops
+    if stops and all(isinstance(item, str) for item in stops):
+        extra: int | str | None = newline_token if isinstance(newline_token, str) else None
+    elif stops and all(isinstance(item, int) for item in stops):
+        extra = newline_token if isinstance(newline_token, int) else None
+    elif not stops:
+        extra = newline_token
+    else:
+        extra = None
+    if extra is not None and extra not in stops:
+        stops.append(extra)
+    return stops
+
+
+def newline_token_from_tokenizer(tokenizer: Any) -> int | None:
+    """One token id for a newline, or None if the tokenizer splits it or is missing."""
+    if tokenizer is None:
+        return None
+    encode = getattr(tokenizer, "encode", None)
+    if not callable(encode):
+        return None
+    try:
+        encoded = encode("\n", add_special_tokens=False)
+    except TypeError:
+        try:
+            encoded = encode("\n")
+        except Exception:
+            return None
+    except Exception:
+        return None
+    if isinstance(encoded, dict):
+        encoded = encoded.get("input_ids", [])
+    try:
+        ids = [int(token) for token in encoded]
+    except TypeError:
+        return None
+    if len(ids) == 1:
+        return ids[0]
+    return None
+
+
+def termination_is_clean(termination: Any) -> bool:
+    """True when the renderer saw a stop or EOS, not a cut-off thought."""
+    if termination is None:
+        return True
+    flag = getattr(termination, "is_clean", None)
+    if isinstance(flag, bool):
+        return flag
+    name = str(getattr(termination, "value", termination)).lower()
+    return "malformed" not in name
+
+
 def message_text(message: Any) -> str:
     if message is None:
         return ""
@@ -127,10 +189,15 @@ class TinkerSampler:
     ) -> list[Completion]:
         if prompt.model_input is None:
             raise RuntimeError("live sampling needs the renderer ModelInput, not a raw encode")
+        renderer_stops = list(self.renderer.get_stop_sequences())
+        newline = "\n" if renderer_stops and all(isinstance(item, str) for item in renderer_stops) else None
+        if newline is None:
+            newline_id = newline_token_from_tokenizer(getattr(self.renderer, "tokenizer", None))
+            newline = newline_id
         params = self.sdk.SamplingParams(
             max_tokens=max_tokens,
             temperature=temperature,
-            stop=self.renderer.get_stop_sequences(),
+            stop=sampling_stop_sequences(renderer_stops, newline),
         )
         result = await self.client.sample(
             prompt=prompt.model_input,
@@ -141,9 +208,19 @@ class TinkerSampler:
         for sequence in result.sequences:
             tokens = [int(token) for token in sequence.tokens]
             logprobs = [float(value) for value in sequence.logprobs]
-            parsed, _termination = self.renderer.parse_response(tokens)
+            parsed, termination = self.renderer.parse_response(tokens)
+            clean = termination_is_clean(termination)
+            # Unfinished thoughts are scored as empty. The raw decode can contain
+            # a move-shaped fragment, and training on that fragment is what made
+            # later samples run to the cap without a finished move.
+            text = message_text(parsed) if clean else ""
             completions.append(
-                Completion(text=message_text(parsed), token_ids=tokens, logprobs=logprobs)
+                Completion(
+                    text=text,
+                    token_ids=tokens,
+                    logprobs=logprobs,
+                    truncated=not clean,
+                )
             )
         return completions
 

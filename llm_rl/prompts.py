@@ -48,10 +48,10 @@ def user_prompt(board: chess.Board) -> str:
     fen = board.fen()
     moves = " ".join(legal_uci(board))
     return (
-        "Reply with exactly one legal chess move in UCI.\n"
-        "A UCI move is the from-square then the to-square, like e2e4.\n"
-        "For a promotion, add a piece letter: e7e8q.\n"
-        "Do not write an explanation.\n"
+        "Your entire reply is one line: a single legal UCI move, then stop.\n"
+        "Example line: e2e4\n"
+        "A promotion looks like e7e8q.\n"
+        "Do not explain. Do not write a plan, a thought, or any word before the move.\n"
         "\n"
         f"FEN: {fen}\n"
         f"Side to move: {side_to_move(fen)}\n"

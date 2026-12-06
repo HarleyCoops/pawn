@@ -36,7 +36,7 @@ class PromptTests(unittest.TestCase):
         self.assertIn(board.fen(), text)
         self.assertIn("e2e4", text)
         self.assertIn("Side to move: white", text)
-        self.assertTrue(text.startswith("Reply with exactly one legal chess move"))
+        self.assertTrue(text.startswith("Your entire reply is one line"))
 
     def test_uci_in_prose_and_case(self) -> None:
         board = chess.Board()
@@ -139,7 +139,20 @@ class RewardTests(unittest.TestCase):
         cfg = RunConfig(puzzle_reward=True)
         parts = score_reply(board, mating, (), mating, cfg)
         self.assertEqual(parts.puzzle_hit, 1.0)
-        self.assertEqual(parts.total, cfg.puzzle_weight)
+        self.assertEqual(parts.total, cfg.puzzle_weight + cfg.format_bonus)
+
+    def test_truncated_text_is_not_a_move_and_exact_format_pays_extra(self) -> None:
+        board = chess.Board()
+        lines = lines_from_eval({"pvs": [{"cp": 30, "line": "e2e4"}, {"cp": 10, "line": "d2d4"}]}, board)
+        cfg = RunConfig()
+        buried = score_reply(board, "I like e2e4 here", lines, None, cfg, truncated=True)
+        self.assertEqual(buried.status, "unparseable")
+        self.assertEqual(buried.total, cfg.illegal_reward)
+        exact = score_reply(board, "e2e4", lines, None, cfg)
+        prose = score_reply(board, "I like e2e4 here", lines, None, cfg)
+        self.assertTrue(exact.exact_format)
+        self.assertFalse(prose.exact_format)
+        self.assertAlmostEqual(exact.total - prose.total, cfg.format_bonus)
 
     def test_stockfish_capture_beats_a_quiet_move(self) -> None:
         path = _stockfish_path()

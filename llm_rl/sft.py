@@ -63,6 +63,7 @@ async def run_sft(
     trainer: SftTrainer,
     cfg: RunConfig,
     learning_rate: float,
+    spent_tokens: int = 0,
 ) -> RunSummary:
     pairs = sft_pairs(examples)
     summary = RunSummary(
@@ -72,12 +73,15 @@ async def run_sft(
         api_called=False,
         token_counter=trainer.token_counter,
         stopped_reason="completed",
-        notes=["SFT target is the best known move (or the puzzle solution), one UCI string."],
+        notes=[
+            "SFT target is one UCI line and nothing else, at the same effort used for sampling. "
+            "That is the warm-start that keeps the reply inside the completion cap."
+        ],
     )
     if not pairs:
         summary.stopped_reason = "no_targets"
         return summary
-    spent = 0
+    spent = spent_tokens
     for step in range(cfg.max_steps):
         batch = _batch(pairs, step, cfg.groups_per_batch)
         projected = sum(trainer.supervised_token_count(user, assistant, cfg.effort) for user, assistant in batch)

@@ -30,6 +30,9 @@ class Completion:
     text: str
     token_ids: list[int]
     logprobs: list[float]
+    # True when the renderer did not see a clean end-of-turn. A UCI string
+    # inside an unfinished thought is not a finished move.
+    truncated: bool = False
 
 
 @dataclass(frozen=True)
@@ -61,6 +64,7 @@ class RewardParts:
     quality: float | None
     puzzle_hit: float | None
     best_move: bool | None
+    exact_format: bool = False
 
 
 @dataclass
@@ -78,6 +82,7 @@ class StepRecord:
     sample_tokens: int
     train_tokens: int
     loss: float | None = None
+    n_truncated: int = 0
 
     @property
     def billed_tokens(self) -> int:
