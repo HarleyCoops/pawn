@@ -1,6 +1,12 @@
 """Train Pawn on preprocessed Stockfish evaluations.
 
     uv run train.py --name pawn1m_180m --positions 180000000
+
+PyTorch, with the MLX recipe: Muon (lr 0.02) on block weight matrices, AdamW
+(lr 3e-3, no moment bias correction) on everything else, bfloat16 blocks and
+template bank, float32 embeddings and heads, 500-step warmup, constant lr,
+linear decay over the final 25%. Loss is move cross-entropy plus 0.5 times
+the value loss. Pass --synthetic N to smoke-train without the Lichess shards.
 """
 
 import argparse
@@ -9,16 +15,15 @@ import json
 import os
 import time
 from dataclasses import asdict
-from functools import partial
 
-import mlx.core as mx
-import mlx.nn as nn
-import mlx.optimizers as optim
 import numpy as np
-from mlx.utils import tree_map, tree_map_with_path
+import torch
+import torch.nn.functional as F
 
 from pawn.engine import Engine, puzzle_accuracy
 from pawn.model import Config, Pawn, count_params, save
+from pawn.optim import AdamW, Muon, pawn_schedule, uses_muon
+from pawn.torch_model import FP32Master, default_device
 
 PAD = 65535
 
@@ -41,25 +46,82 @@ def load_split(paths):
     return out
 
 
-def batch(data, idx):
+def synthetic_split(n: int, seed: int = 0, val_frac: float = 0.1):
+    """Random boards and soft targets, with the same arrays as a prepared shard."""
+    rng = np.random.default_rng(seed)
+    boards = rng.integers(0, 13, size=(n, 64), dtype=np.uint8)
+    aux = np.stack([rng.integers(0, 16, size=n), rng.integers(0, 9, size=n)], axis=1).astype(np.uint8)
+    pol_idx = rng.integers(0, 4096, size=(n, 5), dtype=np.uint16)
+    raw = rng.random((n, 5), dtype=np.float32)
+    pol_p = (raw / raw.sum(axis=1, keepdims=True)).astype(np.float16)
+    value = rng.random(n, dtype=np.float32).astype(np.float16)
+    n_val = max(1, int(n * val_frac))
+    data = {"boards": boards, "aux": aux, "pol_idx": pol_idx, "pol_p": pol_p, "value": value}
+    val = {k: v[:n_val] for k, v in data.items()}
+    train = {k: v[n_val:] for k, v in data.items()}
+    return train, val
+
+
+def batch(data, idx, device):
     return (
-        mx.array(data["boards"][idx].astype(np.int32)),
-        mx.array(data["aux"][idx].astype(np.int32)),
-        mx.array(data["pol_idx"][idx].astype(np.int32)),
-        mx.array(data["pol_p"][idx].astype(np.float32)),
-        mx.array(data["value"][idx].astype(np.float32)),
+        torch.from_numpy(np.ascontiguousarray(data["boards"][idx]).astype(np.int64)).to(device),
+        torch.from_numpy(np.ascontiguousarray(data["aux"][idx]).astype(np.int64)).to(device),
+        torch.from_numpy(np.ascontiguousarray(data["pol_idx"][idx]).astype(np.int64)).to(device),
+        torch.from_numpy(np.ascontiguousarray(data["pol_p"][idx]).astype(np.float32)).to(device),
+        torch.from_numpy(np.ascontiguousarray(data["value"][idx]).astype(np.float32)).to(device),
     )
 
 
 def losses(model, boards, aux, pol_idx, pol_p, value):
     pol, v = model(boards, aux)
-    pol = pol.astype(mx.float32)
-    v = v.astype(mx.float32)
-    logp = pol - mx.logsumexp(pol, axis=-1, keepdims=True)
-    pl = -(mx.take_along_axis(logp, pol_idx, axis=-1) * pol_p).sum(-1).mean()
-    vl = nn.losses.binary_cross_entropy(v, value, with_logits=True).mean()
-    acc = (mx.argmax(pol, axis=-1) == pol_idx[:, 0]).astype(mx.float32).mean()
+    pol = pol.float()
+    v = v.float()
+    logp = pol - torch.logsumexp(pol, dim=-1, keepdim=True)
+    pl = -(logp.gather(-1, pol_idx) * pol_p).sum(-1).mean()
+    vl = F.binary_cross_entropy_with_logits(v, value)
+    acc = (pol.argmax(dim=-1) == pol_idx[:, 0]).float().mean()
     return pl, vl, acc
+
+
+class Trainer:
+    """One optimizer step on fp32 master weights, with the bfloat16 forward split."""
+
+    def __init__(self, model: Pawn, muon_lr, adam_lr, value_weight: float = 0.5):
+        self.model = model
+        self.master = FP32Master(model)
+        self.muon = Muon(muon_lr, weight_decay=0.0)
+        self.adam = AdamW(adam_lr, weight_decay=0.0)
+        self.value_weight = value_weight
+        self.model.train()
+
+    def step(self, boards, aux, pol_idx, pol_p, value):
+        self.model.zero_grad(set_to_none=True)
+        pl, vl, acc = losses(self.model, boards, aux, pol_idx, pol_p, value)
+        (pl + self.value_weight * vl).backward()
+        stats = (pl.detach().item(), vl.detach().item(), acc.detach().item())
+        grads = self.master.grads()
+        muon_names = [name for name in grads if uses_muon(name, self.master.params[name].ndim)]
+        adam_names = [name for name in grads if name not in set(muon_names)]
+        self.muon.step({name: self.master.params[name] for name in muon_names}, {name: grads[name] for name in muon_names})
+        self.adam.step({name: self.master.params[name] for name in adam_names}, {name: grads[name] for name in adam_names})
+        self.master.push()
+        self.model.zero_grad(set_to_none=True)
+        return stats
+
+    @torch.no_grad()
+    def evaluate(self, data, batch_size: int = 2048):
+        self.model.eval()
+        tot = np.zeros(3)
+        n = 0
+        device = self.model.device
+        n_val = len(data["value"])
+        for i in range(0, n_val, batch_size):
+            k = min(batch_size, n_val - i)
+            pl, vl, acc = losses(self.model, *batch(data, np.arange(i, i + k), device))
+            tot += np.array([pl.item(), vl.item(), acc.item()]) * k
+            n += k
+        self.model.train()
+        return tot / n
 
 
 def main():
@@ -75,77 +137,41 @@ def main():
     ap.add_argument("--decay-frac", type=float, default=0.25)
     ap.add_argument("--eval-every", type=int, default=2000)
     ap.add_argument("--puzzles-every", type=int, default=10000)
+    ap.add_argument("--log-every", type=int, default=200)
     ap.add_argument("--dim", type=int, default=96)
     ap.add_argument("--layers", type=int, default=8)
     ap.add_argument("--heads", type=int, default=4)
     ap.add_argument("--no-gab", action="store_true")
+    ap.add_argument("--no-puzzles", action="store_true")
+    ap.add_argument("--synthetic", type=int, default=0, help="train on N random positions instead of shards")
+    ap.add_argument("--device", default=None, help="cuda, cpu, or mps; default picks CUDA, then MPS, then CPU")
     args = ap.parse_args()
 
+    device = torch.device(args.device) if args.device else default_device()
     cfg = Config(dim=args.dim, layers=args.layers, heads=args.heads, gab=not args.no_gab)
-    model = Pawn(cfg)
+    model = Pawn(cfg).to(device)
     n_params = count_params(model)
-    print(f"{args.name}: {n_params:,} params {asdict(cfg)}", flush=True)
+    print(f"{args.name}: {n_params:,} params {asdict(cfg)} device {device} threads {torch.get_num_threads()}", flush=True)
 
-    shards = sorted(glob.glob(os.path.join(args.data, "train_*.npz")))
-    train = load_split(shards)
-    val = load_split([os.path.join(args.data, "val.npz")])
+    if args.synthetic:
+        train, val = synthetic_split(args.synthetic)
+        n_shards = 0
+    else:
+        shards = sorted(glob.glob(os.path.join(args.data, "train_*.npz")))
+        if not shards:
+            raise SystemExit(f"no shards at {args.data}/train_*.npz (or pass --synthetic N)")
+        train = load_split(shards)
+        val = load_split([os.path.join(args.data, "val.npz")])
+        n_shards = len(shards)
     n_train = len(train["value"])
-    print(f"train {n_train:,} positions from {len(shards)} shards, val {len(val['value']):,}", flush=True)
+    print(f"train {n_train:,} positions from {n_shards} shards, val {len(val['value']):,}", flush=True)
 
     steps = args.positions // args.batch
-    decay_start = int(steps * (1 - args.decay_frac))
-
-    def schedule(base):
-        warm = optim.linear_schedule(0.0, base, args.warmup)
-        const = optim.linear_schedule(base, base, decay_start - args.warmup)
-        decay = optim.linear_schedule(base, 0.0, steps - decay_start)
-        return optim.join_schedules([warm, const, decay], [args.warmup, decay_start])
-
-    opt = optim.MultiOptimizer(
-        [optim.Muon(schedule(args.muon_lr), weight_decay=0.0), optim.AdamW(schedule(args.adam_lr), weight_decay=0.0)],
-        [lambda path, w: path.startswith("blocks") and w.ndim == 2],
-    )
-
-    master = model.parameters()
-
-    def compute_dtype(params):
-        low = lambda path, x: x.astype(mx.bfloat16) if path.startswith(("blocks", "templates")) else x
-        return tree_map_with_path(low, params)
-
-    model.update(compute_dtype(master))
-
-    def loss_fn(model, *b):
-        pl, vl, acc = losses(model, *b)
-        return pl + args.value_weight * vl, (pl, vl, acc)
-
-    grad_fn = nn.value_and_grad(model, loss_fn)
-
-    class State:
-        pass
-
-    st = State()
-    st.master = master
-    state = [model.state, opt.state, st.__dict__]
-
-    @partial(mx.compile, inputs=state, outputs=state)
-    def step(*b):
-        (_, aux), g = grad_fn(model, *b)
-        g = tree_map(lambda x: x.astype(mx.float32), g)
-        st.master = opt.apply_gradients(g, st.master)
-        model.update(compute_dtype(st.master))
-        return aux
-
-    eval_fn = mx.compile(lambda *b: losses(model, *b), inputs=[model.state])
-
-    def evaluate():
-        tot = np.zeros(3)
-        n = 0
-        for i in range(0, len(val["value"]), 2048):
-            r = eval_fn(*batch(val, np.arange(i, min(i + 2048, len(val["value"])))))
-            k = min(2048, len(val["value"]) - i)
-            tot += np.array([float(x) for x in r]) * k
-            n += k
-        return tot / n
+    if steps < 1:
+        raise SystemExit("positions // batch is 0; increase --positions or lower --batch")
+    muon_lr = pawn_schedule(args.muon_lr, steps, args.warmup, args.decay_frac)
+    adam_lr = pawn_schedule(args.adam_lr, steps, args.warmup, args.decay_frac)
+    trainer = Trainer(model, muon_lr, adam_lr, args.value_weight)
 
     os.makedirs("checkpoints", exist_ok=True)
     log = open(f"checkpoints/{args.name}.log.jsonl", "a")
@@ -156,38 +182,50 @@ def main():
     run = np.zeros(3)
     r = run
     best_val = float("inf")
+    log_every = args.log_every if steps >= args.log_every else max(1, steps // 5)
     for it in range(1, steps + 1):
         if pos + args.batch > n_train:
             perm = rng.permutation(n_train)
             pos = 0
         idx = np.sort(perm[pos : pos + args.batch])
         pos += args.batch
-        out = step(*batch(train, idx))
-        mx.eval(out, st.master)
-        run += np.array([float(x) for x in out])
-        if it % 200 == 0:
+        out = trainer.step(*batch(train, idx, device))
+        run += np.array(out)
+        if it % log_every == 0:
             el = time.time() - t0
-            r = run / 200
+            r = run / log_every
             run[:] = 0
             print(
                 f"step {it}/{steps} pol {r[0]:.3f} val {r[1]:.4f} acc {r[2]:.3f} "
-                f"{it * args.batch / el:.0f} pos/s eta {(steps - it) * el / it / 60:.0f}m",
+                f"muon_lr {trainer.muon.last_lr:.6f} {it * args.batch / el:.0f} pos/s "
+                f"eta {(steps - it) * el / it / 60:.0f}m",
                 flush=True,
             )
         if it % args.eval_every == 0 or it == steps:
-            pl, vl, acc = evaluate()
-            rec = {"step": it, "seen": it * args.batch, "val_pol": pl, "val_value": vl, "val_acc": acc, "train": list(r)}
+            pl, vl, acc = trainer.evaluate(val)
+            rec = {
+                "step": it,
+                "seen": it * args.batch,
+                "val_pol": float(pl),
+                "val_value": float(vl),
+                "val_acc": float(acc),
+                "train": list(r),
+                "device": str(device),
+            }
             if pl < best_val:
                 best_val = pl
                 save(model, f"checkpoints/{args.name}_best")
-            if it % args.puzzles_every == 0 or it == steps:
+            if not args.no_puzzles and (it % args.puzzles_every == 0 or it == steps):
                 save(model, f"checkpoints/{args.name}")
                 limit = None if it == steps else 1000
+                model.eval()
                 rec["puzzles"], rec["puzzle_bands"] = puzzle_accuracy(Engine(model), limit=limit)
+                model.train()
             print("EVAL", json.dumps(rec), flush=True)
             log.write(json.dumps(rec) + "\n")
             log.flush()
     save(model, f"checkpoints/{args.name}")
+    log.close()
 
 
 if __name__ == "__main__":

@@ -8,7 +8,19 @@ authors = [
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
-    "mlx>=0.32",
     "numpy>=2.5.5",
     "python-chess>=1.999",
+    "torch>=2.5",
+    "safetensors>=0.4",
 ]
+
+# MLX is optional and Mac-only. PyTorch is the runtime everywhere else, and the default on macOS too.
+[project.optional-dependencies]
+mlx = ["mlx>=0.32; sys_platform == 'darwin'"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
