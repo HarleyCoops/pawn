@@ -220,7 +220,7 @@ class Runner:
 
     # ---- evaluation -------------------------------------------------------
     async def evaluate(self, sampling_client: Any, records: list[dict], label: str) -> dict:
-        sampler = TinkerSampler(sampling_client, self.renderer, self.sdk)
+        sampler = TinkerSampler(sampling_client, self.renderer, self.sdk, newline_stop=False)
         sem = asyncio.Semaphore(self.cfg.eval_concurrency)
         eval_tokens = Tokens()
 

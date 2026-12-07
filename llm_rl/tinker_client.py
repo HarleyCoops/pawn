@@ -175,10 +175,12 @@ def _metric_dict(result: Any) -> dict:
 
 
 class TinkerSampler:
-    def __init__(self, client: Any, renderer: Any, sdk: Any) -> None:
+    def __init__(self, client: Any, renderer: Any, sdk: Any, newline_stop: bool = True) -> None:
         self.client = client
         self.renderer = renderer
         self.sdk = sdk
+        # Evals turn this off so a model that thinks across lines can finish its turn.
+        self.newline_stop = newline_stop
 
     async def sample(
         self,
@@ -194,6 +196,8 @@ class TinkerSampler:
         if newline is None:
             newline_id = newline_token_from_tokenizer(getattr(self.renderer, "tokenizer", None))
             newline = newline_id
+        if not self.newline_stop:
+            newline = None
         params = self.sdk.SamplingParams(
             max_tokens=max_tokens,
             temperature=temperature,

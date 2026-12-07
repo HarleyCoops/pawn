@@ -37,7 +37,7 @@ async def ask(fen: str, sampler_path: str | None, model: str, temperature: float
     text = user_prompt(board)
     model_input = renderer.build_generation_prompt([{"role": "user", "content": text}], effort=0.0)
     prompt = RenderedPrompt(text=text, token_ids=tokens_of_model_input(model_input), model_input=model_input)
-    comp = (await TinkerSampler(client, renderer, tinker).sample(prompt, 1, 32, temperature))[0]
+    comp = (await TinkerSampler(client, renderer, tinker, newline_stop=False).sample(prompt, 1, 1024, temperature))[0]
     parsed = parse_model_move(board, comp.text)
     out = {"fen": board.fen(), "reply": comp.text, "move": parsed.uci, "status": parsed.status}
     if parsed.status == "legal" and parsed.uci:
